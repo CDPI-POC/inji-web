@@ -1,0 +1,96 @@
+name: Inji Web CI CD (RKE2)
+
+on:
+  push:
+    branches:
+      - CD-Pipeline
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inji-web-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: sjkarthik/inji-web
+  K8S_NAMESPACE: injiweb
+  K8S_DEPLOYMENT: injiweb
+  K8S_CONTAINER: inji-web
+
+jobs:
+  build-and-push:
+    name: CI - Build and push Inji Web Docker image (tests skipped)
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.image-meta.outputs.image_tag }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Derive immutable Docker image tag
+        id: image-meta
+        shell: bash
+        run: echo "image_tag=CD-Pipeline-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # inji-web/Dockerfile uses npm ci and npm run build.
+      # No unit-test command is invoked in this workflow.
+      - name: Build and push Inji Web
+        uses: docker/build-push-action@v6
+        with:
+          context: ./inji-web
+          file: ./inji-web/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.image-meta.outputs.image_tag }}
+            ${{ env.IMAGE }}:CD-Pipeline
+          build-args: |
+            SOURCE=${{ github.repository }}
+            COMMIT_HASH=${{ github.sha }}
+            COMMIT_ID=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_number }}
+
+  deploy:
+    name: CD - Deploy Inji Web on RKE2 using organization runner
+    needs: build-and-push
+    if: ${{ github.ref == 'refs/heads/CD-Pipeline' }}
+    runs-on: [self-hosted, Linux, X64, rke2-deploy]
+    environment: injiweb
+    timeout-minutes: 30
+    steps:
+      - name: Configure Kubernetes access
+        shell: bash
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.RKE2_KUBECONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KUBECONFIG_CONTENT" ]; then
+            echo "::error::RKE2_KUBECONFIG secret is not set or is not accessible"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/kube"
+          chmod 700 "$RUNNER_TEMP/kube"
+          printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kube/config"
+          chmod 600 "$RUNNER_TEMP/kube/config"
+          echo "KUBECONFIG=$RUNNER_TEMP/kube/config" >> "$GITHUB_ENV"
+
+      - name: Validate target cluster and existing deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl config current-context
+          kubectl get namespace "$K8S_NAMESPACE"
+          kubectl -n "$K8S_NAMESPACE" get deployment "$K8S_DEPLOYMENT"
+          kubectl -n "$K8S_NAMESPACE" get deployment "$K8S_DEPLOYMENT" \
+            -o jsonpath='{range .spec.template.spec.containers[*]}{.name}{"\n"}{end}' \
