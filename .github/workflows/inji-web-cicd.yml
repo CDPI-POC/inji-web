@@ -94,3 +94,36 @@ jobs:
           kubectl -n "$K8S_NAMESPACE" get deployment "$K8S_DEPLOYMENT"
           kubectl -n "$K8S_NAMESPACE" get deployment "$K8S_DEPLOYMENT" \
             -o jsonpath='{range .spec.template.spec.containers[*]}{.name}{"\n"}{end}' \
+            | grep -Fxq "$K8S_CONTAINER" || {
+                echo "::error::Container '$K8S_CONTAINER' not found in deployment '$K8S_DEPLOYMENT'"
+                exit 1
+              }
+          kubectl auth can-i patch deployments -n "$K8S_NAMESPACE" | grep -Fxq yes
+          kubectl -n "$K8S_NAMESPACE" get deployment "$K8S_DEPLOYMENT" \
+            -o jsonpath='{range .spec.template.spec.containers[*]}{.name}{" -> "}{.image}{"\n"}{end}'
+
+      - name: Deploy immutable image and rollback if rollout fails
+        shell: bash
+        env:
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          : "${IMAGE_TAG:?Missing image tag from build job}"
+          NEW_IMAGE="docker.io/${IMAGE}:${IMAGE_TAG}"
+          echo "Deploying ${NEW_IMAGE}"
+          kubectl -n "$K8S_NAMESPACE" set image \
+            "deployment/$K8S_DEPLOYMENT" "$K8S_CONTAINER=$NEW_IMAGE"
+          if ! kubectl -n "$K8S_NAMESPACE" rollout status \
+            "deployment/$K8S_DEPLOYMENT" --timeout=600s; then
+            echo "::error::Rollout did not complete; attempting rollback"
+            kubectl -n "$K8S_NAMESPACE" rollout undo "deployment/$K8S_DEPLOYMENT" || true
+            exit 1
+          fi
+          kubectl -n "$K8S_NAMESPACE" get deployment "$K8S_DEPLOYMENT" \
+            -o jsonpath='{range .spec.template.spec.containers[*]}{.name}{" -> "}{.image}{"\n"}{end}'
+          kubectl -n "$K8S_NAMESPACE" get pods -o wide
+
+      - name: Remove temporary Kubernetes credentials
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/kube/config"
